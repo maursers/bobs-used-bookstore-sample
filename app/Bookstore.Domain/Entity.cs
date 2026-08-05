@@ -1,6 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations;
-
-namespace Bookstore.Domain
+﻿namespace Bookstore.Domain
 {
     public abstract class Entity
     {
@@ -12,8 +10,7 @@ namespace Bookstore.Domain
 
         public DateTime UpdatedOn { get; set; } = DateTime.UtcNow;
 
-        [Timestamp]
-        public byte[] RowVersion { get; set; }
+        public uint RowVersion { get; set; }
 
         public bool IsNewEntity()
         {
