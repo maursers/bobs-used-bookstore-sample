@@ -1,0 +1,774 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Bob's Used Bookstore - SQL Server to Aurora PostgreSQL Modernization Infrastructure.
+  Deploys SQL Server on EC2 (source), a bastion host, and an Aurora PostgreSQL cluster (target)
+  ready for AWS Transform to run a SQL Server modernization job.
+
+Parameters:
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 Key Pair for RDP access to bastion and SQL Server instances
+
+  SQLServerInstanceType:
+    Type: String
+    Default: m5.xlarge
+    AllowedValues: [m5.large, m5.xlarge, m5.2xlarge, r5.large, r5.xlarge]
+    Description: EC2 instance type for SQL Server
+
+  BastionInstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+    Description: EC2 instance type for the bastion host
+
+  AuroraInstanceType:
+    Type: String
+    Default: db.r6g.large
+    AllowedValues: [db.r6g.large, db.r6g.xlarge, db.r6g.2xlarge]
+    Description: Instance type for Aurora PostgreSQL cluster
+
+  DBMasterUsername:
+    Type: String
+    Default: dbadmin
+    Description: Master username for Aurora PostgreSQL
+    MinLength: 4
+    MaxLength: 16
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+
+  DBMasterPassword:
+    Type: String
+    NoEcho: true
+    Description: Master password for Aurora PostgreSQL (min 8 characters)
+    MinLength: 8
+    MaxLength: 41
+
+  SQLServerPassword:
+    Type: String
+    NoEcho: true
+    Description: SA password for SQL Server (min 8 characters, must meet complexity requirements)
+    MinLength: 8
+    MaxLength: 41
+
+  AllowedRDPCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR block allowed to RDP into the bastion host (restrict to your IP)
+
+Mappings:
+  RegionMap:
+    us-east-1:
+      WindowsSQLServer: ami-0a74beed51d813dac
+      WindowsBastion: ami-0ed0165f19a049904
+    us-east-2:
+      WindowsSQLServer: ami-0a74beed51d813dac
+      WindowsBastion: ami-0ed0165f19a049904
+    us-west-2:
+      WindowsSQLServer: ami-0a74beed51d813dac
+      WindowsBastion: ami-0ed0165f19a049904
+    eu-west-1:
+      WindowsSQLServer: ami-0a74beed51d813dac
+      WindowsBastion: ami-0ed0165f19a049904
+
+Resources:
+  # ============================================================
+  # VPC AND NETWORKING
+  # ============================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Modernization-VPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-IGW
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnets (Bastion Host)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Public-Subnet-1
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Public-Subnet-2
+
+  # Private Subnets (SQL Server EC2 + Aurora PostgreSQL)
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Private-Subnet-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Private-Subnet-2
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Public-RT
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RTAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RTAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # NAT Gateway for private subnet internet access (SQL Server updates, DMS agent)
+  NatEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-NAT
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Private-RT
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RTAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RTAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ============================================================
+  # SECURITY GROUPS
+  # ============================================================
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for bastion host - allows RDP from specified CIDR
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: !Ref AllowedRDPCidr
+          Description: RDP access from allowed CIDR
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Bastion-SG
+
+  SQLServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for SQL Server on EC2 - allows access from bastion and DMS
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 1433
+          ToPort: 1433
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+          Description: SQL Server access from bastion host
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+          Description: RDP access from bastion host
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-SQLServer-SG
+
+  AuroraSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Aurora PostgreSQL - allows access from SQL Server EC2, bastion, and DMS
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref SQLServerSecurityGroup
+          Description: PostgreSQL access from SQL Server EC2 (for DMS/Transform)
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref BastionSecurityGroup
+          Description: PostgreSQL access from bastion host
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Aurora-SG
+
+  # DMS Security Group - will be attached to DMS replication instance
+  DMSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for DMS replication instance
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-DMS-SG
+
+  # Allow DMS to reach SQL Server
+  SQLServerFromDMSIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SQLServerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1433
+      ToPort: 1433
+      SourceSecurityGroupId: !Ref DMSSecurityGroup
+      Description: SQL Server access from DMS replication instance
+
+  # Allow DMS to reach Aurora PostgreSQL
+  AuroraFromDMSIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AuroraSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref DMSSecurityGroup
+      Description: PostgreSQL access from DMS replication instance
+
+  # ============================================================
+  # IAM ROLES
+  # ============================================================
+  SQLServerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: SQLServerS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource: '*'
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-SQLServer-Role
+
+  SQLServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref SQLServerInstanceRole
+
+  BastionInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Bastion-Role
+
+  BastionInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref BastionInstanceRole
+
+  # ============================================================
+  # SQL SERVER ON EC2 (SOURCE DATABASE)
+  # ============================================================
+  SQLServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref SQLServerInstanceType
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', WindowsSQLServer]
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroupIds:
+        - !Ref SQLServerSecurityGroup
+      IamInstanceProfile: !Ref SQLServerInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 100
+            VolumeType: gp3
+            Encrypted: true
+        - DeviceName: xvdf
+          Ebs:
+            VolumeSize: 50
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          <powershell>
+          # Configure SQL Server for mixed mode authentication and set SA password
+          Import-Module SQLPS -DisableNameChecking
+
+          # Enable TCP/IP protocol
+          $smo = 'Microsoft.SqlServer.Management.Smo.'
+          $wmi = New-Object ($smo + 'Wmi.ManagedComputer')
+          $uri = "ManagedComputer[@Name='" + (Get-Item env:\computername).Value + "']/ServerInstance[@Name='MSSQLSERVER']/ServerProtocol[@Name='Tcp']"
+          $tcp = $wmi.GetSmoObject($uri)
+          $tcp.IsEnabled = $true
+          $tcp.Alter()
+
+          # Enable Mixed Mode Authentication
+          [System.Reflection.Assembly]::LoadWithPartialName('Microsoft.SqlServer.SMO') | Out-Null
+          $server = New-Object ('Microsoft.SqlServer.Management.Smo.Server') '(local)'
+          $server.Settings.LoginMode = [Microsoft.SqlServer.Management.Smo.ServerLoginMode]::Mixed
+          $server.Alter()
+
+          # Set SA password and enable SA account
+          $saLogin = $server.Logins | Where-Object {$_.Name -eq 'sa'}
+          $saLogin.ChangePassword('${SQLServerPassword}')
+          $saLogin.Enable()
+          $saLogin.Alter()
+
+          # Restart SQL Server to apply changes
+          Restart-Service MSSQLSERVER -Force
+
+          # Wait for SQL Server to come back
+          Start-Sleep -Seconds 30
+
+          # Create the BobsBookstore database
+          Invoke-Sqlcmd -Query "CREATE DATABASE BobsBookstore" -ServerInstance "(local)"
+
+          # Enable CDC for AWS DMS/Transform change data capture
+          Invoke-Sqlcmd -Query "USE BobsBookstore; EXEC sys.sp_cdc_enable_db" -ServerInstance "(local)"
+
+          # Create the bookstore schema tables
+          $createTables = @"
+          USE BobsBookstore;
+
+          CREATE TABLE ReferenceData (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              Type NVARCHAR(50) NOT NULL,
+              Value NVARCHAR(200) NOT NULL,
+              DisplayOrder INT NOT NULL DEFAULT 0
+          );
+
+          CREATE TABLE Customer (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              Sub NVARCHAR(128) NOT NULL,
+              Name NVARCHAR(200) NOT NULL,
+              Email NVARCHAR(200) NULL,
+              CONSTRAINT UQ_Customer_Sub UNIQUE (Sub)
+          );
+
+          CREATE TABLE Address (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              CustomerId INT NOT NULL,
+              Street NVARCHAR(200) NOT NULL,
+              City NVARCHAR(100) NOT NULL,
+              State NVARCHAR(50) NOT NULL,
+              ZipCode NVARCHAR(20) NOT NULL,
+              Country NVARCHAR(100) NOT NULL DEFAULT 'US',
+              CONSTRAINT FK_Address_Customer FOREIGN KEY (CustomerId) REFERENCES Customer(Id)
+          );
+
+          CREATE TABLE Book (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              Title NVARCHAR(300) NOT NULL,
+              Author NVARCHAR(200) NOT NULL,
+              ISBN NVARCHAR(20) NULL,
+              Price DECIMAL(10,2) NOT NULL,
+              PublisherId INT NULL,
+              BookTypeId INT NULL,
+              GenreId INT NULL,
+              ConditionId INT NULL,
+              ImageUrl NVARCHAR(500) NULL,
+              ListedDate DATETIME2 NOT NULL DEFAULT GETDATE(),
+              CustomerId INT NULL,
+              CONSTRAINT FK_Book_Publisher FOREIGN KEY (PublisherId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Book_BookType FOREIGN KEY (BookTypeId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Book_Genre FOREIGN KEY (GenreId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Book_Condition FOREIGN KEY (ConditionId) REFERENCES ReferenceData(Id)
+          );
+
+          CREATE TABLE ShoppingCart (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              CustomerId INT NOT NULL,
+              CreatedDate DATETIME2 NOT NULL DEFAULT GETDATE(),
+              CONSTRAINT FK_ShoppingCart_Customer FOREIGN KEY (CustomerId) REFERENCES Customer(Id)
+          );
+
+          CREATE TABLE ShoppingCartItem (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              ShoppingCartId INT NOT NULL,
+              BookId INT NOT NULL,
+              Quantity INT NOT NULL DEFAULT 1,
+              CONSTRAINT FK_ShoppingCartItem_Cart FOREIGN KEY (ShoppingCartId) REFERENCES ShoppingCart(Id),
+              CONSTRAINT FK_ShoppingCartItem_Book FOREIGN KEY (BookId) REFERENCES Book(Id)
+          );
+
+          CREATE TABLE Orders (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              CustomerId INT NOT NULL,
+              OrderDate DATETIME2 NOT NULL DEFAULT GETDATE(),
+              Status NVARCHAR(50) NOT NULL DEFAULT 'Pending',
+              TotalAmount DECIMAL(10,2) NOT NULL DEFAULT 0,
+              AddressId INT NULL,
+              CONSTRAINT FK_Order_Customer FOREIGN KEY (CustomerId) REFERENCES Customer(Id),
+              CONSTRAINT FK_Order_Address FOREIGN KEY (AddressId) REFERENCES Address(Id)
+          );
+
+          CREATE TABLE OrderItem (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              OrderId INT NOT NULL,
+              BookId INT NOT NULL,
+              Price DECIMAL(10,2) NOT NULL,
+              Quantity INT NOT NULL DEFAULT 1,
+              CONSTRAINT FK_OrderItem_Order FOREIGN KEY (OrderId) REFERENCES Orders(Id),
+              CONSTRAINT FK_OrderItem_Book FOREIGN KEY (BookId) REFERENCES Book(Id)
+          );
+
+          CREATE TABLE Offer (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              Title NVARCHAR(300) NOT NULL,
+              Author NVARCHAR(200) NOT NULL,
+              ISBN NVARCHAR(20) NULL,
+              Price DECIMAL(10,2) NOT NULL,
+              PublisherId INT NULL,
+              BookTypeId INT NULL,
+              GenreId INT NULL,
+              ConditionId INT NULL,
+              CustomerId INT NULL,
+              Status NVARCHAR(50) NOT NULL DEFAULT 'Pending',
+              SubmittedDate DATETIME2 NOT NULL DEFAULT GETDATE(),
+              CONSTRAINT FK_Offer_Publisher FOREIGN KEY (PublisherId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Offer_BookType FOREIGN KEY (BookTypeId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Offer_Genre FOREIGN KEY (GenreId) REFERENCES ReferenceData(Id),
+              CONSTRAINT FK_Offer_Condition FOREIGN KEY (ConditionId) REFERENCES ReferenceData(Id)
+          );
+
+          -- Insert seed reference data
+          INSERT INTO ReferenceData (Type, Value, DisplayOrder) VALUES
+          ('Publisher', 'Penguin', 1), ('Publisher', 'HarperCollins', 2),
+          ('Publisher', 'Simon & Schuster', 3), ('Publisher', 'Random House', 4),
+          ('BookType', 'Hardcover', 1), ('BookType', 'Paperback', 2), ('BookType', 'eBook', 3),
+          ('Genre', 'Fiction', 1), ('Genre', 'Non-Fiction', 2), ('Genre', 'Science Fiction', 3),
+          ('Genre', 'Mystery', 4), ('Genre', 'Biography', 5),
+          ('Condition', 'New', 1), ('Condition', 'Like New', 2),
+          ('Condition', 'Good', 3), ('Condition', 'Fair', 4);
+
+          -- Enable CDC on all tables for DMS
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'ReferenceData', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'Customer', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'Address', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'Book', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'ShoppingCart', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'ShoppingCartItem', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'Orders', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'OrderItem', @role_name = NULL;
+          EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 'Offer', @role_name = NULL;
+          "@
+          Invoke-Sqlcmd -Query $createTables -ServerInstance "(local)"
+
+          # Signal success
+          Write-Output "SQL Server configuration complete"
+          </powershell>
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-SQLServer-Source
+        - Key: Application
+          Value: BobsBookstore
+        - Key: Role
+          Value: SourceDatabase
+
+  # ============================================================
+  # BASTION HOST (Windows - for RDP access to SQL Server)
+  # ============================================================
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref BastionInstanceType
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', WindowsBastion]
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      IamInstanceProfile: !Ref BastionInstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 50
+            VolumeType: gp3
+            Encrypted: true
+      UserData:
+        Fn::Base64: |
+          <powershell>
+          # Install SQL Server Management Studio (SSMS)
+          $ssmsUrl = "https://aka.ms/ssmsfullsetup"
+          $ssmsInstaller = "C:\Temp\SSMS-Setup.exe"
+          New-Item -ItemType Directory -Force -Path "C:\Temp"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -Uri $ssmsUrl -OutFile $ssmsInstaller
+          Start-Process -FilePath $ssmsInstaller -Args "/install /quiet /norestart" -Wait
+
+          # Install pgAdmin for Aurora PostgreSQL management
+          $pgAdminUrl = "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/v8.4/windows/pgadmin4-8.4-x64.exe"
+          $pgAdminInstaller = "C:\Temp\pgadmin4-setup.exe"
+          Invoke-WebRequest -Uri $pgAdminUrl -OutFile $pgAdminInstaller
+          Start-Process -FilePath $pgAdminInstaller -Args "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+
+          Write-Output "Bastion host configuration complete"
+          </powershell>
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Bastion
+        - Key: Application
+          Value: BobsBookstore
+        - Key: Role
+          Value: BastionHost
+
+  # ============================================================
+  # AURORA POSTGRESQL (TARGET DATABASE)
+  # ============================================================
+  AuroraSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for Aurora PostgreSQL cluster
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Aurora-SubnetGroup
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      DBClusterIdentifier: bobsbookstore-aurora-target
+      Engine: aurora-postgresql
+      EngineVersion: '15.10'
+      MasterUsername: !Ref DBMasterUsername
+      MasterUserPassword: !Ref DBMasterPassword
+      DatabaseName: bobsbookstore
+      DBSubnetGroupName: !Ref AuroraSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+      Port: 5432
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Aurora-Target
+        - Key: Application
+          Value: BobsBookstore
+        - Key: Role
+          Value: TargetDatabase
+
+  AuroraInstance1:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: bobsbookstore-aurora-target-1
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceClass: !Ref AuroraInstanceType
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Aurora-Instance-1
+
+  AuroraInstance2:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: bobsbookstore-aurora-target-2
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceClass: !Ref AuroraInstanceType
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+      Tags:
+        - Key: Name
+          Value: BobsBookstore-Aurora-Instance-2
+
+  # ============================================================
+  # DMS REPLICATION SUBNET GROUP (for AWS Transform)
+  # ============================================================
+  DMSSubnetGroup:
+    Type: AWS::DMS::ReplicationSubnetGroup
+    Properties:
+      ReplicationSubnetGroupIdentifier: bobsbookstore-dms-subnet-group
+      ReplicationSubnetGroupDescription: Subnet group for DMS replication instance
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  # ============================================================
+  # SSM PARAMETERS (connection info for AWS Transform)
+  # ============================================================
+  SSMSourceEndpoint:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /BobsBookstore/Transform/SourceEndpoint
+      Type: String
+      Value: !GetAtt SQLServerInstance.PrivateIp
+      Description: SQL Server source database private IP
+
+  SSMAuroraEndpoint:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /BobsBookstore/Transform/TargetEndpoint
+      Type: String
+      Value: !GetAtt AuroraCluster.Endpoint.Address
+      Description: Aurora PostgreSQL target cluster endpoint
+
+  SSMAuroraReaderEndpoint:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /BobsBookstore/Transform/TargetReaderEndpoint
+      Type: String
+      Value: !GetAtt AuroraCluster.ReadEndpoint.Address
+      Description: Aurora PostgreSQL target cluster reader endpoint
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+Outputs:
+  VPCId:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub '${AWS::StackName}-VPCId'
+
+  BastionPublicIP:
+    Description: Public IP of the bastion host (use for RDP)
+    Value: !GetAtt BastionHost.PublicIp
+
+  SQLServerPrivateIP:
+    Description: Private IP of the SQL Server EC2 instance
+    Value: !GetAtt SQLServerInstance.PrivateIp
+
+  SQLServerConnectionString:
+    Description: SQL Server connection string (from bastion or DMS)
+    Value: !Sub 'Server=${SQLServerInstance.PrivateIp},1433;Database=BobsBookstore;User Id=sa;Password=<your-password>;'
+
+  AuroraClusterEndpoint:
+    Description: Aurora PostgreSQL cluster writer endpoint
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+
+  AuroraReaderEndpoint:
+    Description: Aurora PostgreSQL cluster reader endpoint
+    Value: !GetAtt AuroraCluster.ReadEndpoint.Address
+
+  AuroraPort:
+    Description: Aurora PostgreSQL port
+    Value: '5432'
+
+  AuroraConnectionString:
+    Description: Aurora PostgreSQL connection string
+    Value: !Sub 'Host=${AuroraCluster.Endpoint.Address};Port=5432;Database=bobsbookstore;Username=${DBMasterUsername};Password=<your-password>;'
+
+  DMSSubnetGroupId:
+    Description: DMS Replication Subnet Group for AWS Transform
+    Value: !Ref DMSSubnetGroup
+
+  DMSSecurityGroupId:
+    Description: Security Group ID to use for DMS replication instance
+    Value: !Ref DMSSecurityGroup
+    Export:
+      Name: !Sub '${AWS::StackName}-DMSSecurityGroupId'
+
+  TransformSourceConfig:
+    Description: AWS Transform source configuration summary
+    Value: !Sub |
+      Source: SQL Server 2019 on EC2
+      Endpoint: ${SQLServerInstance.PrivateIp}:1433
+      Database: BobsBookstore
+      Auth: SQL Server Authentication (sa)
+      CDC: Enabled
+
+  TransformTargetConfig:
+    Description: AWS Transform target configuration summary
+    Value: !Sub |
+      Target: Aurora PostgreSQL 15.4
+      Endpoint: ${AuroraCluster.Endpoint.Address}:5432
+      Database: bobsbookstore
+      Auth: ${DBMasterUsername}

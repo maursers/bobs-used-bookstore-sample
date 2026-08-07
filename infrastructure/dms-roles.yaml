@@ -1,0 +1,110 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'DMS Service Roles for AWS Transform SQL Server Modernization'
+
+Resources:
+  DMSCloudWatchLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dms-cloudwatch-logs-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - dms.amazonaws.com
+                - schema-conversion.dms.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonDMSCloudWatchLogsRole
+
+  DMSS3AccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dms-s3-access-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - dms.amazonaws.com
+                - schema-conversion.dms.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3TaggedAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                  - s3:PutObject
+                  - s3:PutBucketVersioning
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                Resource: arn:aws:s3:::atx-db-modernization-*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+
+  DMSSecretsManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dms-secrets-manager-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - dms.amazonaws.com
+                - schema-conversion.dms.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SecretsManagerTaggedAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    secretsmanager:ResourceTag/Project: atx-db-modernization
+                    secretsmanager:ResourceTag/Owner: database-connector
+
+  DMSVPCRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: dms-vpc-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - dms.amazonaws.com
+                - schema-conversion.dms.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonDMSVPCManagementRole
+
+Outputs:
+  DMSCloudWatchLogsRoleArn:
+    Description: ARN of the DMS CloudWatch Logs Role
+    Value: !GetAtt DMSCloudWatchLogsRole.Arn
+  DMSS3AccessRoleArn:
+    Description: ARN of the DMS S3 Access Role
+    Value: !GetAtt DMSS3AccessRole.Arn
+  DMSSecretsManagerRoleArn:
+    Description: ARN of the DMS Secrets Manager Role
+    Value: !GetAtt DMSSecretsManagerRole.Arn
+  DMSVPCRoleArn:
+    Description: ARN of the DMS VPC Role
+    Value: !GetAtt DMSVPCRole.Arn
